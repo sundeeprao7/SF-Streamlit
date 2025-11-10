@@ -1,0 +1,1322 @@
+import streamlit as st
+import pandas as pd
+from snowflake.snowpark.context import get_active_session
+import json
+from datetime import datetime, timedelta
+
+# --- Page Configuration ---
+st.set_page_config(
+    page_title="Snowflake AI Data Quality Assessment",
+    page_icon="🤖",
+    layout="wide"
+)
+
+# --- Helper Functions ---
+@st.cache_resource
+def get_snowflake_session():
+    """Get the active Snowflake session (automatically provided by SiS)."""
+    return get_active_session()
+
+def get_databases(session):
+    """Fetch all available databases"""
+    try:
+        result = session.sql("SHOW DATABASES;").collect()
+        return [row['name'] for row in result]
+    except Exception as e:
+        st.error(f"Error fetching databases: {e}")
+        return []
+
+def get_schemas(session, database):
+    """Fetch schemas for a database"""
+    try:
+        result = session.sql(f"SHOW SCHEMAS IN DATABASE {database};").collect()
+        return [row['name'] for row in result]
+    except Exception as e:
+        st.error(f"Error fetching schemas: {e}")
+        return []
+
+def get_tables(session, database, schema):
+    """Fetch tables for a schema"""
+    try:
+        result = session.sql(f"SHOW TABLES IN SCHEMA {database}.{schema};").collect()
+        return [row['name'] for row in result]
+    except Exception as e:
+        st.error(f"Error fetching tables: {e}")
+        return []
+
+def get_table_schema(session, database, schema, table):
+    """Fetches the schema (column names and data types) for a given table."""
+    query = f"""
+    SELECT 
+        COLUMN_NAME, 
+        DATA_TYPE, 
+        IS_NULLABLE,
+        CASE 
+            WHEN IS_NULLABLE = 'NO' THEN 'NOT NULL'
+            ELSE 'NULLABLE'
+        END AS NULLABLE_STATUS
+    FROM "{database}".INFORMATION_SCHEMA.COLUMNS
+    WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}'
+    ORDER BY ORDINAL_POSITION;
+    """
+    try:
+        schema_df = session.sql(query).to_pandas()
+        if len(schema_df) == 0:
+            st.warning(f"No columns found for table '{database}.{schema}.{table}'.")
+            return None
+        return schema_df
+    except Exception as e:
+        st.error(f"Error fetching schema: {e}")
+        return None
+
+def get_table_columns(session, database, schema, table):
+    """Get list of column names for a table"""
+    try:
+        query = f"""
+        SELECT COLUMN_NAME
+        FROM "{database}".INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}'
+        ORDER BY ORDINAL_POSITION;
+        """
+        result = session.sql(query).to_pandas()
+        return result['COLUMN_NAME'].tolist()
+    except Exception as e:
+        st.error(f"Error fetching columns: {e}")
+        return []
+
+def run_cortex_query(session, prompt, model='snowflake-arctic'):
+    """
+    Execute a Cortex AI query and return the response
+    
+    Args:
+        session: Active Snowflake session
+        prompt: Text prompt to send to the AI model
+        model: Cortex model to use (default: snowflake-arctic)
+    
+    Returns:
+        str: AI model response or None if error
+    """
+    try:
+        # Use $$ delimiter to handle special characters in prompts
+        query = f"SELECT SNOWFLAKE.CORTEX.COMPLETE('{model}', $${prompt}$$) AS RESPONSE;"
+        
+        # Execute query and get result
+        result = session.sql(query).to_pandas()
+        
+        if not result.empty:
+            return str(result.iloc[0, 0])
+        else:
+            return None
+            
+    except Exception as e:
+        st.error(f"Cortex AI Error: {e}")
+        return None
+
+def calculate_completeness(session, database, schema, table, column):
+    """Calculate completeness score for a column"""
+    query = f"""
+    SELECT 
+        CASE WHEN COUNT(*) = 0 THEN 0 
+        ELSE (COUNT("{column}") / COUNT(*)) * 100 
+        END AS COMPLETENESS_SCORE 
+    FROM "{database}"."{schema}"."{table}";
+    """
+    try:
+        result = session.sql(query).collect()
+        return round(result[0]['COMPLETENESS_SCORE'], 2)
+    except Exception as e:
+        st.error(f"Error calculating completeness for {column}: {e}")
+        return None
+
+def calculate_uniqueness(session, database, schema, table, column):
+    """Calculate uniqueness score for a column"""
+    query = f"""
+    SELECT 
+        CASE WHEN COUNT("{column}") = 0 THEN 0 
+        ELSE (COUNT(DISTINCT "{column}") / COUNT("{column}")) * 100 
+        END AS UNIQUENESS_SCORE 
+    FROM "{database}"."{schema}"."{table}";
+    """
+    try:
+        result = session.sql(query).collect()
+        return round(result[0]['UNIQUENESS_SCORE'], 2)
+    except Exception as e:
+        st.error(f"Error calculating uniqueness for {column}: {e}")
+        return None
+
+def detect_column_type(column_name, data_type):
+    """Predict semantic type based on column name and data type"""
+    col_lower = column_name.lower()
+    
+    if 'email' in col_lower or 'e_mail' in col_lower:
+        return 'email'
+    elif 'phone' in col_lower or 'mobile' in col_lower or 'telephone' in col_lower:
+        return 'phone'
+    elif 'date' in data_type.upper() or 'timestamp' in data_type.upper():
+        return 'date'
+    elif 'url' in col_lower or 'website' in col_lower:
+        return 'url'
+    elif 'zip' in col_lower or 'postal' in col_lower:
+        return 'zipcode'
+    elif 'ssn' in col_lower or 'social_security' in col_lower:
+        return 'ssn'
+    else:
+        return 'unknown'
+
+def calculate_conformity(session, database, schema, table, column, column_type):
+    """Calculate conformity based on detected column type"""
+    
+    conformity_checks = {
+        'email': f"""
+            SELECT 
+                CASE WHEN COUNT(*) = 0 THEN 100
+                ELSE (SUM(CASE WHEN "{column}" RLIKE '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{{2,}}$' THEN 1 ELSE 0 END) / COUNT(*)) * 100 
+                END AS CONFORMITY_RATE
+            FROM "{database}"."{schema}"."{table}"
+            WHERE "{column}" IS NOT NULL;
+        """,
+        'phone': f"""
+            SELECT 
+                CASE WHEN COUNT(*) = 0 THEN 100
+                ELSE (SUM(CASE WHEN "{column}" RLIKE '^\\+?[1-9]\\d{{1,14}}$' THEN 1 ELSE 0 END) / COUNT(*)) * 100 
+                END AS CONFORMITY_RATE
+            FROM "{database}"."{schema}"."{table}"
+            WHERE "{column}" IS NOT NULL;
+        """,
+        'url': f"""
+            SELECT 
+                CASE WHEN COUNT(*) = 0 THEN 100
+                ELSE (SUM(CASE WHEN "{column}" RLIKE '^https?://[^\\s]+$' THEN 1 ELSE 0 END) / COUNT(*)) * 100 
+                END AS CONFORMITY_RATE
+            FROM "{database}"."{schema}"."{table}"
+            WHERE "{column}" IS NOT NULL;
+        """,
+        'zipcode': f"""
+            SELECT 
+                CASE WHEN COUNT(*) = 0 THEN 100
+                ELSE (SUM(CASE WHEN "{column}" RLIKE '^[0-9]{{5}}(-[0-9]{{4}})?$' THEN 1 ELSE 0 END) / COUNT(*)) * 100 
+                END AS CONFORMITY_RATE
+            FROM "{database}"."{schema}"."{table}"
+            WHERE "{column}" IS NOT NULL;
+        """
+    }
+    
+    if column_type not in conformity_checks:
+        return 100  # No specific conformity check for this type
+    
+    try:
+        result = session.sql(conformity_checks[column_type]).collect()
+        return round(result[0]['CONFORMITY_RATE'], 2)
+    except Exception as e:
+        st.error(f"Error calculating conformity for {column}: {e}")
+        return None
+
+def check_row_level_duplicates(session, database, schema, table):
+    """Check for row-level duplicates across ALL columns (entire row duplicates)"""
+    
+    # Get all columns from the table
+    all_cols = get_table_columns(session, database, schema, table)
+    
+    if not all_cols:
+        st.error("No columns found in the table")
+        return pd.DataFrame()
+    
+    # Create column list with proper quoting
+    col_list = ', '.join([f'"{col}"' for col in all_cols])
+    
+    # Query to find exact duplicate rows
+    query = f"""
+    WITH duplicate_analysis AS (
+        SELECT 
+            {col_list},
+            COUNT(*) as DUPLICATE_COUNT,
+            COUNT(*) - 1 as EXCESS_COPIES
+        FROM "{database}"."{schema}"."{table}"
+        GROUP BY {col_list}
+        HAVING COUNT(*) > 1
+    ),
+    duplicate_summary AS (
+        SELECT 
+            COUNT(*) as TOTAL_DUPLICATE_GROUPS,
+            SUM(DUPLICATE_COUNT) as TOTAL_DUPLICATE_ROWS,
+            SUM(EXCESS_COPIES) as TOTAL_EXCESS_ROWS
+        FROM duplicate_analysis
+    )
+    SELECT 
+        da.*,
+        ds.TOTAL_DUPLICATE_GROUPS,
+        ds.TOTAL_DUPLICATE_ROWS,
+        ds.TOTAL_EXCESS_ROWS
+    FROM duplicate_analysis da
+    CROSS JOIN duplicate_summary ds
+    ORDER BY da.DUPLICATE_COUNT DESC
+    LIMIT 100;
+    """
+    
+    try:
+        result = session.sql(query).to_pandas()
+        return result
+    except Exception as e:
+        st.error(f"Error checking duplicates: {e}")
+        return pd.DataFrame()
+
+def check_primary_foreign_key_integrity(session, parent_db, parent_schema, parent_table, parent_key,
+                                       child_db, child_schema, child_table, child_key):
+    """Check referential integrity between parent and child tables"""
+    
+    # Find orphaned records (child records without parent)
+    orphaned_query = f"""
+    SELECT 
+        c."{child_key}",
+        COUNT(*) as ORPHANED_COUNT
+    FROM "{child_db}"."{child_schema}"."{child_table}" c
+    LEFT JOIN "{parent_db}"."{parent_schema}"."{parent_table}" p
+        ON c."{child_key}" = p."{parent_key}"
+    WHERE p."{parent_key}" IS NULL AND c."{child_key}" IS NOT NULL
+    GROUP BY c."{child_key}"
+    ORDER BY ORPHANED_COUNT DESC
+    LIMIT 100;
+    """
+    
+    # Summary stats
+    summary_query = f"""
+    SELECT 
+        COUNT(DISTINCT c."{child_key}") as TOTAL_CHILD_KEYS,
+        COUNT(DISTINCT p."{parent_key}") as MATCHED_PARENT_KEYS,
+        COUNT(DISTINCT CASE WHEN p."{parent_key}" IS NULL AND c."{child_key}" IS NOT NULL THEN c."{child_key}" END) as ORPHANED_KEYS
+    FROM "{child_db}"."{child_schema}"."{child_table}" c
+    LEFT JOIN "{parent_db}"."{parent_schema}"."{parent_table}" p
+        ON c."{child_key}" = p."{parent_key}";
+    """
+    
+    try:
+        orphaned_df = session.sql(orphaned_query).to_pandas()
+        summary_df = session.sql(summary_query).to_pandas()
+        return orphaned_df, summary_df
+    except Exception as e:
+        st.error(f"Error checking referential integrity: {e}")
+        return pd.DataFrame(), pd.DataFrame()
+
+def run_ai_quality_analysis(session, database, schema, table, schema_df, selected_columns=None):
+    """Run comprehensive AI-powered data quality analysis"""
+    
+    results = []
+    
+    # Filter to selected columns if specified
+    if selected_columns and len(selected_columns) > 0:
+        schema_df = schema_df[schema_df['COLUMN_NAME'].isin(selected_columns)]
+    
+    for _, row in schema_df.iterrows():
+        column = row['COLUMN_NAME']
+        data_type = row['DATA_TYPE']
+        
+        # Calculate metrics
+        completeness = calculate_completeness(session, database, schema, table, column)
+        uniqueness = calculate_uniqueness(session, database, schema, table, column)
+        
+        # Detect column type and calculate conformity
+        column_type = detect_column_type(column, data_type)
+        conformity = calculate_conformity(session, database, schema, table, column, column_type)
+        
+        # Identify issues
+        issues = []
+        if completeness is not None and completeness < 90:
+            issues.append(f"Low completeness ({completeness}%)")
+        if uniqueness is not None and uniqueness < 100:
+            issues.append(f"Duplicates detected ({uniqueness}% unique)")
+        if conformity is not None and conformity < 90:
+            issues.append(f"Low conformity ({conformity}%)")
+        
+        results.append({
+            'Column': column,
+            'Data Type': data_type,
+            'Semantic Type': column_type,
+            'Completeness (%)': completeness,
+            'Uniqueness (%)': uniqueness,
+            'Conformity (%)': conformity,
+            'Issues': ', '.join(issues) if issues else 'None',
+            'Status': '✅' if not issues else '⚠️'
+        })
+    
+    return pd.DataFrame(results)
+
+def calculate_data_maturity_score(dq_results):
+    """Calculate overall data maturity score and categorize maturity level"""
+    total_columns = len(dq_results)
+    columns_with_issues = len(dq_results[dq_results['Issues'] != 'None'])
+    
+    # Calculate weighted score
+    avg_completeness = dq_results['Completeness (%)'].mean()
+    avg_uniqueness = dq_results['Uniqueness (%)'].mean()
+    avg_conformity = dq_results['Conformity (%)'].mean()
+    
+    # Weighted maturity score (40% completeness, 30% uniqueness, 30% conformity)
+    maturity_score = (avg_completeness * 0.4) + (avg_uniqueness * 0.3) + (avg_conformity * 0.3)
+    
+    # Determine maturity level
+    if maturity_score >= 95:
+        maturity_level = "Excellent"
+        maturity_color = "green"
+        maturity_emoji = "🌟"
+    elif maturity_score >= 85:
+        maturity_level = "Good"
+        maturity_color = "blue"
+        maturity_emoji = "✅"
+    elif maturity_score >= 70:
+        maturity_level = "Fair"
+        maturity_color = "orange"
+        maturity_emoji = "⚠️"
+    else:
+        maturity_level = "Poor"
+        maturity_color = "red"
+        maturity_emoji = "❌"
+    
+    return {
+        'score': round(maturity_score, 2),
+        'level': maturity_level,
+        'color': maturity_color,
+        'emoji': maturity_emoji,
+        'total_columns': total_columns,
+        'columns_with_issues': columns_with_issues,
+        'avg_completeness': round(avg_completeness, 2),
+        'avg_uniqueness': round(avg_uniqueness, 2),
+        'avg_conformity': round(avg_conformity, 2)
+    }
+
+def generate_ai_recommendations(session, database, schema, table, dq_results):
+    """Generate AI recommendations based on data quality issues"""
+    
+    issues_summary = []
+    for _, row in dq_results.iterrows():
+        if row['Issues'] != 'None':
+            issues_summary.append(f"Column '{row['Column']}': {row['Issues']}")
+    
+    if not issues_summary:
+        return "No data quality issues detected! Your data is in excellent condition. 🎉"
+    
+    prompt = f"""
+    You are a data quality expert. A data quality assessment was performed on the table {database}.{schema}.{table}.
+    
+    The following data quality issues were detected:
+    {chr(10).join(issues_summary)}
+    
+    Provide:
+    1. A brief summary of the overall data quality state
+    2. Top 3-5 actionable recommendations to fix these issues
+    3. Potential business impact if these issues are not addressed
+    
+    Keep your response concise and actionable.
+    """
+    
+    return run_cortex_query(session, prompt)
+
+def get_date_columns_with_details(session, database, schema, table):
+    """Get detailed information about date/timestamp columns for temporal analysis"""
+    try:
+        query = f"""
+        SELECT 
+            COLUMN_NAME,
+            DATA_TYPE,
+            ORDINAL_POSITION,
+            '' as COLUMN_COMMENT
+        FROM "{database}".INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = '{schema}' 
+        AND TABLE_NAME = '{table}'
+        AND (DATA_TYPE LIKE '%DATE%' OR DATA_TYPE LIKE '%TIMESTAMP%')
+        ORDER BY ORDINAL_POSITION;
+        """
+        result = session.sql(query).to_pandas()
+        return result
+    except Exception as e:
+        st.error(f"Error fetching date columns: {e}")
+        return pd.DataFrame()
+
+def get_best_date_column(session, database, schema, table, date_columns_df):
+    """Intelligently select the best date column for volume analysis"""
+    
+    if date_columns_df.empty:
+        return None, "No date columns found"
+    
+    # Priority keywords for column names (in order of preference)
+    priority_keywords = [
+        ['created', 'insert', 'load'],  # Creation/loading timestamps
+        ['updated', 'modified', 'changed'],  # Update timestamps  
+        ['effective', 'valid', 'start'],  # Business date ranges
+        ['transaction', 'process', 'batch'],  # Transaction dates
+        ['date', 'time', 'timestamp']  # Generic date columns
+    ]
+    
+    best_column = None
+    best_reason = ""
+    
+    # Check each priority level
+    for priority_level, keywords in enumerate(priority_keywords):
+        for _, row in date_columns_df.iterrows():
+            column_name = row['COLUMN_NAME'].lower()
+            # Handle empty or null COLUMN_COMMENT safely
+            column_comment = str(row.get('COLUMN_COMMENT', '') or '').lower()
+            
+            # Check if any keyword matches column name (ignore comment for now since it may not be available)
+            for keyword in keywords:
+                if keyword in column_name:
+                    best_column = row['COLUMN_NAME']
+                    best_reason = f"Selected '{best_column}' (contains '{keyword}' - priority level {priority_level + 1})"
+                    return best_column, best_reason
+    
+    # If no keyword match, prefer TIMESTAMP over DATE
+    timestamp_cols = date_columns_df[date_columns_df['DATA_TYPE'].str.contains('TIMESTAMP', case=False)]
+    if not timestamp_cols.empty:
+        best_column = timestamp_cols.iloc[0]['COLUMN_NAME']
+        best_reason = f"Selected '{best_column}' (TIMESTAMP type - more precise for volume analysis)"
+        return best_column, best_reason
+    
+    # Fallback to first date column
+    best_column = date_columns_df.iloc[0]['COLUMN_NAME']
+    best_reason = f"Selected '{best_column}' (first available date column)"
+    
+    return best_column, best_reason
+
+def validate_date_column_data(session, database, schema, table, date_column, days=30):
+    """Simple validation for date column data"""
+    
+    try:
+        # Simple validation query
+        query = f"""
+        SELECT 
+            COUNT(*) as total_records,
+            COUNT("{date_column}") as non_null_dates,
+            COUNT(DISTINCT "{date_column}") as distinct_dates
+        FROM "{database}"."{schema}"."{table}";
+        """
+        
+        result = session.sql(query).to_pandas()
+        
+        if result.empty:
+            return False, "No data returned from query", {}
+        
+        row = result.iloc[0]
+        total_records = int(row.iloc[0])  # Use iloc for positional access
+        non_null_dates = int(row.iloc[1])
+        distinct_dates = int(row.iloc[2])
+        
+        # Basic checks
+        if total_records == 0:
+            return False, "Table is empty", {}
+        
+        if non_null_dates == 0:
+            return False, "No date values found", {}
+        
+        if distinct_dates < 2:
+            return False, "Need at least 2 different dates for analysis", {}
+        
+        # Simple validation info with proper key names
+        validation_info = {
+            'total_records': total_records,
+            'non_null_dates': non_null_dates,
+            'distinct_dates': distinct_dates,
+            'distinct_days': distinct_dates,  # Add this alias for compatibility
+            'coverage_pct': round((non_null_dates / total_records) * 100, 1)
+        }
+        
+        return True, "Validation passed", validation_info
+        
+    except Exception as e:
+        return False, f"Validation error: {str(e)}", {}
+
+def analyze_daily_record_counts(session, database, schema, table, date_column, days=30):
+    """Simple daily record count analysis"""
+    
+    query = f"""
+    SELECT 
+        DATE_TRUNC('DAY', "{date_column}")::DATE as ANALYSIS_DATE,
+        COUNT(*) as RECORD_COUNT
+    FROM "{database}"."{schema}"."{table}"
+    WHERE "{date_column}" IS NOT NULL
+    GROUP BY DATE_TRUNC('DAY', "{date_column}")::DATE
+    ORDER BY ANALYSIS_DATE DESC
+    LIMIT {days};
+    """
+    
+    try:
+        result = session.sql(query).to_pandas()
+        
+        if result.empty:
+            return pd.DataFrame()
+        
+        # Normalize column names to lowercase
+        result.columns = result.columns.str.lower()
+        
+        # Simple calculations
+        avg_count = result['record_count'].mean()
+        std_count = result['record_count'].std()
+        
+        result['avg_count'] = avg_count
+        result['is_anomaly'] = False
+        
+        if std_count > 0:
+            result['is_anomaly'] = abs(result['record_count'] - avg_count) > (2 * std_count)
+        
+        result['anomaly_level'] = result['is_anomaly'].apply(lambda x: 'HIGH' if x else 'NORMAL')
+        
+        return result
+        
+    except Exception as e:
+        st.error(f"Error analyzing daily record counts: {e}")
+        return pd.DataFrame()
+
+# --- Main Application ---
+st.title("🤖 Snowflake AI Data Quality Assessment Framework")
+st.info("AI-powered data quality assessment with **Multi-Table Support**, **Column Selection**, **Row-Level Duplicates**, **PK/FK Integrity**, and **Data Maturity Scoring**.")
+
+# Get session
+session = get_snowflake_session()
+
+# Initialize session state
+if "selected_database" not in st.session_state:
+    st.session_state.selected_database = None
+if "selected_schemas" not in st.session_state:
+    st.session_state.selected_schemas = []
+if "selected_tables" not in st.session_state:
+    st.session_state.selected_tables = {}
+
+# Sidebar for table selection
+with st.sidebar:
+    st.header("📂 Data Selection")
+    
+    # Analysis mode
+    analysis_mode = st.radio(
+        "Analysis Mode",
+        ["Single Table Analysis", "Multi-Table Analysis", "Referential Integrity Check"],
+        help="Choose the type of analysis you want to perform"
+    )
+    
+    st.divider()
+    
+    # Database selection
+    databases = get_databases(session)
+    selected_db = st.selectbox("Select Database", databases, key="db_select")
+    
+    if selected_db:
+        st.session_state.selected_database = selected_db
+        
+        if analysis_mode == "Single Table Analysis":
+            # Single schema and table selection
+            schemas = get_schemas(session, selected_db)
+            selected_schema = st.selectbox("Select Schema", schemas, key="schema_select")
+            
+            if selected_schema:
+                tables = get_tables(session, selected_db, selected_schema)
+                selected_table = st.selectbox("Select Table", tables, key="table_select")
+                
+                if selected_table:
+                    st.session_state.selected_schemas = [selected_schema]
+                    st.session_state.selected_tables = {selected_schema: [selected_table]}
+                    st.success(f"✅ Selected: `{selected_db}.{selected_schema}.{selected_table}`")
+        
+        elif analysis_mode == "Multi-Table Analysis":
+            # Multiple schema and table selection
+            schemas = get_schemas(session, selected_db)
+            selected_schemas = st.multiselect("Select Schemas", schemas, key="multi_schema_select")
+            
+            if selected_schemas:
+                st.session_state.selected_schemas = selected_schemas
+                st.session_state.selected_tables = {}
+                
+                for schema in selected_schemas:
+                    tables = get_tables(session, selected_db, schema)
+                    selected_tables = st.multiselect(
+                        f"Tables in {schema}",
+                        tables,
+                        key=f"tables_{schema}"
+                    )
+                    if selected_tables:
+                        st.session_state.selected_tables[schema] = selected_tables
+                
+                total_tables = sum(len(tables) for tables in st.session_state.selected_tables.values())
+                if total_tables > 0:
+                    st.success(f"✅ Selected {total_tables} table(s) across {len(selected_schemas)} schema(s)")
+        
+        else:  # Referential Integrity Check
+            st.subheader("Parent Table (PK)")
+            parent_schema = st.selectbox("Parent Schema", get_schemas(session, selected_db), key="parent_schema")
+            if parent_schema:
+                parent_table = st.selectbox("Parent Table", get_tables(session, selected_db, parent_schema), key="parent_table")
+                if parent_table:
+                    parent_columns = get_table_columns(session, selected_db, parent_schema, parent_table)
+                    parent_key = st.selectbox("Primary Key Column", parent_columns, key="parent_key")
+            
+            st.divider()
+            
+            st.subheader("Child Table (FK)")
+            child_schema = st.selectbox("Child Schema", get_schemas(session, selected_db), key="child_schema")
+            if child_schema:
+                child_table = st.selectbox("Child Table", get_tables(session, selected_db, child_schema), key="child_table")
+                if child_table:
+                    child_columns = get_table_columns(session, selected_db, child_schema, child_table)
+                    child_key = st.selectbox("Foreign Key Column", child_columns, key="child_key")
+            
+            if 'parent_table' in locals() and 'child_table' in locals():
+                st.success(f"✅ Parent: `{parent_schema}.{parent_table}.{parent_key}`\n\n✅ Child: `{child_schema}.{child_table}.{child_key}`")
+
+# Main content
+if analysis_mode == "Single Table Analysis" and st.session_state.selected_tables:
+    database = st.session_state.selected_database
+    schema = st.session_state.selected_schemas[0]
+    table = st.session_state.selected_tables[schema][0]
+    
+    st.header(f"📊 Data Quality Assessment: `{database}.{schema}.{table}`")
+    
+    # Fetch schema
+    with st.spinner("Fetching table schema..."):
+        schema_df = get_table_schema(session, database, schema, table)
+    
+    if schema_df is not None:
+        # Column selection
+        all_columns = schema_df['COLUMN_NAME'].tolist()
+        
+        col1, col2 = st.columns([2, 1])
+        with col1:
+            selected_columns = st.multiselect(
+                "🎯 Select Columns to Analyze (leave empty for all columns)",
+                all_columns,
+                default=[],
+                help="Select specific columns or leave empty to analyze all columns"
+            )
+        
+        with col2:
+            st.metric("Total Columns", len(all_columns))
+            st.metric("Selected Columns", len(selected_columns) if selected_columns else len(all_columns))
+        
+        # Display schema
+        with st.expander("📋 View Table Schema", expanded=False):
+            st.dataframe(schema_df, use_container_width=True)
+        
+        st.divider()
+        
+        # Tabs for different analyses
+        tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+            "✏️ Custom Checks",
+            "🔍 AI Quality Analysis", 
+            "🔄 Row-Level Duplicates",
+            "📊 Volume Anomaly Detection",
+            "🤖 AI Suggestions", 
+            "📈 Data Maturity Summary"
+        ])
+        
+        with tab1:
+            st.subheader("Custom Data Quality Check (Natural Language)")
+            st.markdown("Describe the check you want in plain English, and AI will generate the SQL.")
+            
+            nl_prompt = st.text_area(
+                "Your check description:",
+                placeholder="e.g., 'Find all customers where the email is invalid'"
+            )
+            
+            if st.button("🤖 Generate Custom SQL", key="generate_custom_sql"):
+                if nl_prompt:
+                    with st.spinner("🤖 Translating to SQL..."):
+                        schema_str = "\n".join([f"- {row['COLUMN_NAME']} ({row['DATA_TYPE']})" 
+                                              for _, row in schema_df.iterrows()])
+                        
+                        prompt = f"""
+                        You are a Snowflake SQL expert. Schema for {database}.{schema}.{table}:
+                        {schema_str}
+                        
+                        Convert this request to SQL:
+                        "{nl_prompt}"
+                        
+                        Return ONLY the SQL query with proper double-quoted identifiers.
+                        Use: "{database}"."{schema}"."{table}" and "{{{{column_name}}}}" format.
+                        """
+                        
+                        custom_sql = run_cortex_query(session, prompt)
+                        
+                        if custom_sql:
+                            custom_sql = custom_sql.strip().strip("```sql").strip("```").strip()
+                            st.session_state.custom_sql = custom_sql
+                else:
+                    st.warning("Please enter a description.")
+            
+            if "custom_sql" in st.session_state:
+                st.code(st.session_state.custom_sql, language='sql')
+                
+                if st.button("Run Custom Check", key="run_custom_check"):
+                    try:
+                        result_df = session.sql(st.session_state.custom_sql).to_pandas()
+                        st.metric("Rows Returned", len(result_df))
+                        st.dataframe(result_df, use_container_width=True)
+                    except Exception as e:
+                        st.error(f"Error running query: {e}")
+        
+        with tab2:
+            st.subheader("Comprehensive Data Quality Analysis")
+            st.markdown("Run automated quality checks on selected columns.")
+            
+            if st.button("🚀 Run AI Quality Analysis", type="primary", key="run_ai_analysis"):
+                with st.spinner("🤖 Analyzing data quality..."):
+                    dq_results = run_ai_quality_analysis(session, database, schema, table, schema_df, selected_columns)
+                    st.session_state.dq_results = dq_results
+            
+            if "dq_results" in st.session_state:
+                dq_results = st.session_state.dq_results
+                
+                # Summary metrics
+                total_columns = len(dq_results)
+                columns_with_issues = len(dq_results[dq_results['Issues'] != 'None'])
+                avg_completeness = dq_results['Completeness (%)'].mean()
+                avg_uniqueness = dq_results['Uniqueness (%)'].mean()
+                
+                col1, col2, col3, col4 = st.columns(4)
+                with col1:
+                    st.metric("Analyzed Columns", total_columns)
+                with col2:
+                    st.metric("Columns with Issues", columns_with_issues)
+                with col3:
+                    st.metric("Avg Completeness", f"{avg_completeness:.2f}%")
+                with col4:
+                    st.metric("Avg Uniqueness", f"{avg_uniqueness:.2f}%")
+                
+                st.divider()
+                
+                # Display results
+                st.dataframe(dq_results, use_container_width=True, height=400)
+                
+                # AI Recommendations
+                st.subheader("🤖 AI-Generated Recommendations")
+                if st.button("Generate AI Recommendations", key="generate_recommendations"):
+                    with st.spinner("🤖 AI is analyzing and generating recommendations..."):
+                        recommendations = generate_ai_recommendations(session, database, schema, table, dq_results)
+                        if recommendations:
+                            st.info(recommendations)
+        
+        with tab3:
+            st.subheader("🔄 Row-Level Duplicate Detection")
+            st.markdown("Identify **exact duplicate rows** across all columns in the table.")
+            
+            # Remove the column selection part since we're checking all columns
+            st.info("💡 This check analyzes **entire rows** for exact duplicates across all columns.")
+            
+            if st.button("🔍 Check for Row Duplicates", type="primary", key="check_duplicates"):
+                with st.spinner("Checking for complete row duplicates..."):
+                    duplicates_df = check_row_level_duplicates(session, database, schema, table)
+                    st.session_state.duplicates_df = duplicates_df
+            
+            if "duplicates_df" in st.session_state:
+                dup_df = st.session_state.duplicates_df
+                
+                if not dup_df.empty:
+                    # Extract summary metrics
+                    total_groups = dup_df['TOTAL_DUPLICATE_GROUPS'].iloc[0] if 'TOTAL_DUPLICATE_GROUPS' in dup_df.columns else len(dup_df)
+                    total_dup_rows = dup_df['TOTAL_DUPLICATE_ROWS'].iloc[0] if 'TOTAL_DUPLICATE_ROWS' in dup_df.columns else dup_df['DUPLICATE_COUNT'].sum()
+                    total_excess = dup_df['TOTAL_EXCESS_ROWS'].iloc[0] if 'TOTAL_EXCESS_ROWS' in dup_df.columns else (dup_df['DUPLICATE_COUNT'] - 1).sum()
+                    
+                    st.error(f"⚠️ Found **{total_groups}** duplicate row groups!")
+                    
+                    # Metrics
+                    col1, col2, col3 = st.columns(3)
+                    with col1:
+                        st.metric("Duplicate Groups", f"{total_groups:,}")
+                    with col2:
+                        st.metric("Total Duplicate Rows", f"{total_dup_rows:,}")
+                    with col3:
+                        st.metric("Excess Rows to Remove", f"{total_excess:,}")
+                    
+                    st.divider()
+                    
+                    # Show duplicate data (remove summary columns for display)
+                    display_df = dup_df.drop(columns=[col for col in ['TOTAL_DUPLICATE_GROUPS', 'TOTAL_DUPLICATE_ROWS', 'TOTAL_EXCESS_ROWS'] if col in dup_df.columns])
+                    st.dataframe(display_df, use_container_width=True, height=400)
+                    
+                    # Download option
+                    csv = display_df.to_csv(index=False)
+                    st.download_button(
+                        label="📥 Download Duplicates Report",
+                        data=csv,
+                        file_name=f"row_duplicates_{table}.csv",
+                        mime="text/csv"
+                    )
+                    
+                    st.divider()
+                    
+                    # Generate deduplication SQL
+                    if st.button("🤖 Generate Deduplication SQL", key="generate_dedup_sql"):
+                        # Get all columns for the dedup SQL
+                        all_columns = get_table_columns(session, database, schema, table)
+                        col_list = ', '.join([f'"{col}"' for col in all_columns])
+                        
+                        dedup_sql = f"""
+-- Option 1: Create deduplicated table (RECOMMENDED - SAFE)
+CREATE OR REPLACE TABLE "{database}"."{schema}"."{table}_DEDUPED" AS
+SELECT *
+FROM (
+    SELECT 
+        *,
+        ROW_NUMBER() OVER (PARTITION BY {col_list} ORDER BY (SELECT NULL)) as RN
+    FROM "{database}"."{schema}"."{table}"
+)
+WHERE RN = 1;
+
+-- Option 2: Delete duplicates in place (USE WITH EXTREME CAUTION!)
+-- BACKUP YOUR TABLE FIRST!
+/*
+-- Step 1: Create temporary table with unique rows
+CREATE OR REPLACE TRANSIENT TABLE "{database}"."{schema}"."{table}_TEMP" AS
+SELECT *
+FROM (
+    SELECT 
+        *,
+        ROW_NUMBER() OVER (PARTITION BY {col_list} ORDER BY (SELECT NULL)) as RN
+    FROM "{database}"."{schema}"."{table}"
+)
+WHERE RN = 1;
+
+-- Step 2: Replace original table
+DROP TABLE "{database}"."{schema}"."{table}";
+ALTER TABLE "{database}"."{schema}"."{table}_TEMP" RENAME TO "{table}";
+*/
+
+-- Verification query - Run this to confirm results
+SELECT 
+    (SELECT COUNT(*) FROM "{database}"."{schema}"."{table}") as ORIGINAL_COUNT,
+    (SELECT COUNT(*) FROM "{database}"."{schema}"."{table}_DEDUPED") as DEDUPED_COUNT,
+    ORIGINAL_COUNT - DEDUPED_COUNT as REMOVED_DUPLICATES,
+    ROUND((REMOVED_DUPLICATES / ORIGINAL_COUNT) * 100, 2) as DEDUP_PERCENTAGE;
+                        """
+                        
+                        st.code(dedup_sql, language='sql')
+                        
+                        st.warning("""
+                        ⚠️ **IMPORTANT DEDUPLICATION STEPS:**
+                        1. **Option 1 is RECOMMENDED** - Creates a new clean table
+                        2. Review the duplicate records above before proceeding
+                        3. Always backup your original table first
+                        4. Test on a sample/copy table before production
+                        5. Run the verification query to confirm results
+                        """)
+                else:
+                    st.success("✅ No exact row duplicates found! All rows are unique.")
+                    st.info("This means every row in your table is completely unique across all columns.")
+        
+        with tab4:
+            st.subheader("📊 Daily Volume Anomaly Detection")
+            st.markdown("Analyze daily record counts to identify anomalies, trends, and data loading issues.")
+            
+            # Get detailed date column information
+            with st.spinner("🔍 Analyzing table structure for date columns..."):
+                date_columns_df = get_date_columns_with_details(session, database, schema, table)
+            
+            if date_columns_df.empty:
+                # Simple message when no date columns exist
+                st.error("❌ **Volume Analysis Cannot Be Performed**")
+                st.info("This table does not contain any DATE or TIMESTAMP columns required for volume analysis.")
+                
+                # Show available columns as reference
+                with st.expander("📋 View Available Columns", expanded=False):
+                    all_cols = get_table_columns(session, database, schema, table)
+                    if all_cols:
+                        col_types_query = f"""
+                        SELECT COLUMN_NAME, DATA_TYPE
+                        FROM "{database}".INFORMATION_SCHEMA.COLUMNS
+                        WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}'
+                        ORDER BY ORDINAL_POSITION;
+                        """
+                        try:
+                            cols_with_types = session.sql(col_types_query).to_pandas()
+                            st.dataframe(cols_with_types, use_container_width=True)
+                        except:
+                            st.write("Available columns:", ", ".join(all_cols))
+                        
+                        st.markdown("**💡 To enable volume analysis:**")
+                        st.markdown("- Add a DATE or TIMESTAMP column to track when records were created/loaded")
+                        st.markdown("- Common column names: `CREATED_DATE`, `INSERT_TIMESTAMP`, `LOAD_DATE`, etc.")
+            else:
+                # Automatically determine the best date column
+                recommended_column, recommendation_reason = get_best_date_column(session, database, schema, table, date_columns_df)
+                
+                # Display available date columns with details
+                st.subheader("📅 Available Date Columns")
+                display_df = date_columns_df[['COLUMN_NAME', 'DATA_TYPE']].copy()
+                display_df.columns = ['Column Name', 'Data Type']
+                st.dataframe(display_df, use_container_width=True)
+                
+                # Show recommendation
+                if recommended_column:
+                    st.success(f"🎯 **Recommended**: {recommendation_reason}")
+                
+                col1, col2, col3 = st.columns([2, 1, 1])
+                
+                with col1:
+                    # Use recommended column as default
+                    date_column_options = date_columns_df['COLUMN_NAME'].tolist()
+                    default_index = 0
+                    if recommended_column and recommended_column in date_column_options:
+                        default_index = date_column_options.index(recommended_column)
+                    
+                    selected_date_column = st.selectbox(
+                        "📅 Select Date Column for Analysis",
+                        date_column_options,
+                        index=default_index,
+                        help="AI-recommended column is pre-selected based on column name and type analysis"
+                    )
+                
+                with col2:
+                    analysis_days = st.selectbox(
+                        "📆 Analysis Period",
+                        [7, 14, 30, 60, 90],
+                        index=2,  # Default to 30 days
+                        help="Number of days to analyze for volume patterns"
+                    )
+                
+                with col3:
+                    # Validate button
+                    if st.button("🔍 Validate Column", help="Check if selected column has sufficient data"):
+                        with st.spinner("Validating date column..."):
+                            is_valid, validation_msg, validation_info = validate_date_column_data(
+                                session, database, schema, table, selected_date_column, analysis_days
+                            )
+                            
+                            if is_valid:
+                                st.success("✅ Column validation passed!")
+                                st.info(f"📊 **Data Summary**: {validation_info['total_records']:,} total records, "
+                                        f"{validation_info['coverage_pct']}% have dates, "
+                                        f"{validation_info['distinct_days']} distinct days")
+                            else:
+                                st.error(f"❌ {validation_msg}")
+                                if 'validation_info' in locals() and validation_info:
+                                    st.info(f"📊 Current data: {validation_info.get('total_records', 0):,} records, "
+                                           f"{validation_info.get('distinct_days', 0)} distinct days")
+                
+                st.divider()
+                
+                if st.button("🚀 Analyze Volume Patterns", type="primary", key="analyze_volume"):
+                    # First validate the selected date column
+                    with st.spinner("🔍 Validating selected date column..."):
+                        is_valid, validation_msg, validation_info = validate_date_column_data(
+                            session, database, schema, table, selected_date_column, analysis_days
+                        )
+                    
+                    if not is_valid:
+                        st.error(f"❌ Cannot proceed with analysis: {validation_msg}")
+                        if validation_info:
+                            st.info(f"� **Data Details**: "
+                                   f"Total Records: {validation_info.get('total_records', 0):,}, "
+                                   f"Records with Dates: {validation_info.get('non_null_dates', 0):,}, "
+                                   f"Date Coverage: {validation_info.get('coverage_pct', 0):.1f}%, "
+                                   f"Distinct Days: {validation_info.get('distinct_days', 0)}, "
+                                   f"Date Range: {validation_info.get('date_range_days', 0)} days")
+                        st.warning("💡 **Suggestions**: Try selecting a different date column or reduce the analysis period.")
+                    else:
+                        # Validation passed, proceed with analysis
+                        st.success(f"✅ Validation passed: {validation_msg}")
+                        
+                        with st.spinner(f"�🔍 Analyzing daily record counts for the last {analysis_days} days..."):
+                            # Show validation summary
+                            st.info(f"📊 **Analyzing**: {validation_info['total_records']:,} records across "
+                                   f"{validation_info['distinct_days']} days using column '{selected_date_column}'")
+                            
+                            # Analyze daily record counts
+                            daily_data = analyze_daily_record_counts(
+                                session, database, schema, table, selected_date_column, analysis_days
+                            )
+                            
+                            if not daily_data.empty:
+                                st.session_state.daily_volume_data = daily_data
+                                st.session_state.selected_date_column = selected_date_column
+                                st.session_state.analysis_days = analysis_days
+                            else:
+                                st.error("No data returned from volume analysis. This may indicate an issue with the date filter or table structure.")
+                
+                # Display results if available
+                if "daily_volume_data" in st.session_state:
+                    daily_data = st.session_state.daily_volume_data
+                    used_date_column = st.session_state.get('selected_date_column', 'Unknown')
+                    used_analysis_days = st.session_state.get('analysis_days', 'Unknown')
+                    
+                    # Analysis header with details
+                    st.subheader("📈 Volume Analysis Results")
+                    st.info(f"📅 **Analysis Details**: Using column `{used_date_column}` for {used_analysis_days}-day period")
+                    
+                    # Summary metrics
+                    col1, col2, col3, col4 = st.columns(4)
+                    with col1:
+                        st.metric("Days Analyzed", len(daily_data))
+                    with col2:
+                        anomaly_count = len(daily_data[daily_data['is_anomaly'] == True])
+                        st.metric("Anomaly Days", anomaly_count, 
+                                delta=f"{(anomaly_count/len(daily_data)*100):.1f}% of total",
+                                delta_color="inverse")
+                    with col3:
+                        st.metric("Avg Daily Count", f"{daily_data['record_count'].mean():,.0f}")
+                    with col4:
+                        st.metric("Max Daily Count", f"{daily_data['record_count'].max():,.0f}")
+                    
+                    st.divider()
+                    
+                    # Display the results table
+                    st.subheader("📊 Daily Record Count Analysis")
+                    
+                    # Display key columns
+                    display_df = daily_data[['analysis_date', 'record_count', 'anomaly_level']].copy()
+                    display_df.columns = ['Date', 'Record Count', 'Anomaly Level']
+                    
+                    st.dataframe(display_df, use_container_width=True, height=400)
+                    
+                    # Show anomalies
+                    anomalies = daily_data[daily_data['is_anomaly'] == True]
+                    if not anomalies.empty:
+                        st.subheader("⚠️ Detected Anomalies")
+                        for _, row in anomalies.head(5).iterrows():
+                            st.warning(f"**{row['analysis_date']}**: {row['record_count']:,} records (vs avg: {row['avg_count']:,.0f})")
+                    else:
+                        st.success("✅ No significant anomalies detected!")
+                    
+                    # Download option
+                    st.divider()
+                    csv_data = daily_data.to_csv(index=False)
+                    st.download_button(
+                        label="📥 Download Volume Analysis",
+                        data=csv_data,
+                        file_name=f"volume_analysis_{table}_{analysis_days}days.csv",
+                        mime="text/csv"
+                    )
+        
+        with tab5:
+            st.subheader("AI-Suggested Data Quality Checks")
+            st.markdown("Let AI suggest specific SQL queries to check for common data quality issues.")
+            
+            if st.button("🤖 Get AI Suggestions", key="get_ai_suggestions"):
+                with st.spinner("🤖 AI is generating suggestions..."):
+                    schema_str = "\n".join([f"- {row['COLUMN_NAME']} ({row['DATA_TYPE']})" 
+                                          for _, row in schema_df.iterrows()])
+
+                    prompt = f"""
+                    You are a data quality expert for Snowflake SQL.
+                    Table schema for {database}.{schema}.{table}:
+                    {schema_str}
+
+                    Generate 5-7 common data quality checks for this table.
+                    Return as JSON array with format:
+                    [{{"check_name": "Check Name", "description": "What it checks", "sql": "SELECT query"}}]
+
+                    Use proper double-quoted identifiers: "{database}"."{schema}"."{table}" and "column_name"
+                    """
+
+                    response = run_cortex_query(session, prompt)
+
+                    if response:
+                        try:
+                            cleaned_response = response.strip()
+                            if cleaned_response.startswith("```json"):
+                                cleaned_response = cleaned_response[7:]
+                            if cleaned_response.endswith("```"):
+                                cleaned_response = cleaned_response[:-3]
+                            cleaned_response = cleaned_response.strip()
+                            
+                            suggestions = json.loads(cleaned_response)
+                            st.session_state.suggestions = suggestions
+                        except Exception as e:
+                            st.error(f"Error parsing AI response: {e}")
+                            st.code(response)
+            
+            if "suggestions" in st.session_state:
+                for idx, suggestion in enumerate(st.session_state.suggestions):
+                    with st.expander(f"✅ {suggestion.get('check_name', f'Check {idx+1}')}", expanded=False):
+                        st.markdown(f"**Description:** {suggestion.get('description', 'N/A')}")
+                        st.code(suggestion.get('sql', ''), language='sql')
+                        
+                        if st.button(f"Run Check {idx+1}", key=f"run_check_{idx}"):
+                            try:
+                                result_df = session.sql(suggestion.get('sql', '')).to_pandas()
+                                st.dataframe(result_df, use_container_width=True)
+                            except Exception as e:
+                                st.error(f"Error running query: {e}")
+        
+        with tab6:
+            st.subheader("📈 Data Maturity Summary")
+            st.markdown("Get a high-level overview of your data quality and maturity level.")
+            
+            if st.button("🚀 Calculate Data Maturity Score", type="primary", key="maturity_btn"):
+                with st.spinner("🤖 Analyzing data maturity..."):
+                    dq_results = run_ai_quality_analysis(session, database, schema, table, schema_df, selected_columns)
+                    st.session_state.dq_results = dq_results
+                    
+                    maturity_summary = calculate_data_maturity_score(dq_results)
+                    st.session_state.maturity_summary = maturity_summary
+            
+            if "maturity_summary" in st.session_state:
+                maturity = st.session_state.maturity_summary
+                
+                # Display maturity score prominently
+                st.markdown(f"""
+                <div style="text-align: center; padding: 30px; background-color: #{maturity['color']}22; border-radius: 10px; border: 2px solid {maturity['color']};">
+                    <h1 style="color: {maturity['color']}; margin: 0;">{maturity['emoji']} {maturity['score']}%</h1>
+                    <h3 style="color: {maturity['color']}; margin: 10px 0;">Data Maturity Level: {maturity['level']}</h3>
+                </div>
+                """, unsafe_allow_html=True)
+                
+                st.divider()
+                
+                # Key metrics in columns
+                col1, col2, col3, col4 = st.columns(4)
+                with col1:
+                    st.metric("Total Columns", maturity['total_columns'])
+                with col2:
+                    st.metric("Columns with Issues", maturity['columns_with_issues'], 
+                             delta=f"-{maturity['total_columns'] - maturity['columns_with_issues']}" if maturity['columns_with_issues'] > 0 else "0",
+                             delta_color="inverse")
+                with col3:
+                    st.metric("Avg Completeness", f"{maturity['avg_completeness']}%")
+                with col4:
+                    st.metric("Avg Uniqueness", f"{maturity['avg_uniqueness']}%")
+                
+                st.divider()
+                
+                # Quality dimension breakdown
+                st.subheader("Quality Dimension Breakdown")
+                col1, col2, col3 = st.columns(3)
+                
+                with col1:
+                    st.markdown("**Completeness**")
+                    st.progress(maturity['avg_completeness'] / 100)
+                    st.caption(f"{maturity['avg_completeness']}% - Measures data presence")
+                
+                with col2:
+                    st.markdown("**Uniqueness**")
+                    st.progress(maturity['avg_uniqueness'] / 100)
+                    st.caption(f"{maturity['avg_uniqueness']}% - Measures duplicate records")
+                
+                with col3:
+                    st.markdown("**Conformity**")
+                    st.progress(maturity['avg_conformity'] / 100)
+                    st.caption(f"{maturity['avg_conformity']}% - Measures format compliance")
+                
+                st.divider()
+                
+                # Maturity level explanation
+                st.subheader("What does this mean?")
+                
+                if maturity['level'] == "Excellent":
+                    st.success("""
+                    **🌟 Excellent Data Maturity!**
+                    
+                    Your data is in outstanding condition with minimal quality issues.
+                    """)
+                elif maturity['level'] == "Good":
+                    st.info("""
+                    **✅ Good Data Maturity**
+                    
+                    Your data quality is above average with minor issues.
+                    """)
+                elif maturity['level'] == "Fair":
+                    st.warning("""
+                    **⚠️ Fair Data Maturity**
+                    
+                    Your data has moderate quality issues that need attention.
+                    """)
+                else:
+                    st.error("""
+                    **❌ Poor Data Maturity**
+                    
+                    Your data has significant quality issues requiring immediate attention.
+                    """)
+                
+                # Display detailed results
+                if "dq_results" in st.session_state:
+                    with st.expander("📊 View Detailed Quality Results", expanded=False):
+                        st.dataframe(st.session_state.dq_results, use_container_width=True, height=400)
+
+elif analysis_mode == "Referential Integrity Check":
+    st.header("🔗 Referential Integrity Check (PK/FK)")
+    
+    if 'parent_table' in locals() and 'child_table' in locals() and 'parent_key' in locals() and 'child_key' in locals():
+        
+        if st.button("🚀 Check Referential Integrity", type="primary", key="check_integrity"):
+            with st.spinner("Checking referential integrity..."):
+                orphaned_df, summary_df = check_primary_foreign_key_integrity(
+                    session,
+                    selected_db, parent_schema, parent_table, parent_key,
+                    selected_db, child_schema, child_table, child_key
+                )
+                st.session_state.orphaned_df = orphaned_df
+                st.session_state.fk_summary_df = summary_df
+        
+        if "fk_summary_df" in st.session_state and not st.session_state.fk_summary_df.empty:
+            summary = st.session_state.fk_summary_df.iloc[0]
+            
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("Total Child Keys", f"{summary['TOTAL_CHILD_KEYS']:,}")
+            with col2:
+                st.metric("Matched Parent Keys", f"{summary['MATCHED_PARENT_KEYS']:,}")
+            with col3:
+                orphaned_count = summary['ORPHANED_KEYS']
+                st.metric("Orphaned Keys", f"{orphaned_count:,}", 
+                         delta=f"{orphaned_count}" if orphaned_count > 0 else "0",
+                         delta_color="inverse")
+            
+            st.divider()
+            
+            if "orphaned_df" in st.session_state and not st.session_state.orphaned_df.empty:
+                st.error(f"⚠️ Found {len(st.session_state.orphaned_df)} orphaned records!")
+                st.subheader("Orphaned Records (Child records without Parent)")
+                st.dataframe(st.session_state.orphaned_df, use_container_width=True, height=400)
+            else:
+                st.success("✅ No referential integrity issues found!")
+    else:
+        st.info("👈 Please select parent and child tables in the sidebar")
+
+elif analysis_mode == "Multi-Table Analysis":
+    st.header("📊 Multi-Table Data Quality Analysis")
+    
+    if st.session_state.selected_tables:
+        if st.button("🚀 Analyze All Selected Tables", type="primary", key="analyze_multi_tables"):
+            all_results = []
+            
+            for schema in st.session_state.selected_tables:
+                for table in st.session_state.selected_tables[schema]:
+                    with st.spinner(f"Analyzing {schema}.{table}..."):
+                        schema_df = get_table_schema(session, selected_db, schema, table)
+                        if schema_df is not None:
+                            dq_results = run_ai_quality_analysis(session, selected_db, schema, table, schema_df)
+                            dq_results['Schema'] = schema
+                            dq_results['Table'] = table
+                            all_results.append(dq_results)
+            
+            if all_results:
+                combined_results = pd.concat(all_results, ignore_index=True)
+                st.session_state.multi_table_results = combined_results
+        
+        if "multi_table_results" in st.session_state:
+            results = st.session_state.multi_table_results
+            
+            # Overall summary
+            st.subheader("Overall Summary")
+            col1, col2, col3, col4 = st.columns(4)
+            with col1:
+                st.metric("Total Tables", results['Table'].nunique())
+            with col2:
+                st.metric("Total Columns", len(results))
+            with col3:
+                issues_count = len(results[results['Issues'] != 'None'])
+                st.metric("Columns with Issues", issues_count)
+            with col4:
+                avg_completeness = results['Completeness (%)'].mean()
+                st.metric("Avg Completeness", f"{avg_completeness:.2f}%")
+            
+            st.divider()
+            
+            # Results by table
+            st.subheader("Results by Table")
+            for table_name in results['Table'].unique():
+                table_data = results[results['Table'] == table_name]
+                with st.expander(f"📋 {table_data['Schema'].iloc[0]}.{table_name}", expanded=False):
+                    st.dataframe(table_data.drop(['Schema', 'Table'], axis=1), use_container_width=True)
+    else:
+        st.info("👈 Please select schemas and tables in the sidebar")
+
+else:
+    st.info("👈 Please select database, schema, and table from the sidebar to begin analysis.")
+
+# Footer
+st.divider()
+st.caption("Built with Streamlit, Snowflake Cortex AI, and Snowpark • Advanced Data Quality Assessment Framework")
